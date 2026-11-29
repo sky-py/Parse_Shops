@@ -52,7 +52,8 @@ def translate(element):
 # Anything else raises PriceMarkupChanged: the parser must be revised by hand.
 # ---------------------------------------------------------------------------------------------------------------------
 
-PRICE_RE = re.compile(r'\d{1,3}(?: \d{3})* грн')
+CURRENCY_RE = re.compile(r'грн|₴')  # site switched from 'грн' to '₴' on 2026-11-28
+PRICE_RE = re.compile(r'(\d{1,3}(?: \d{3})*) (?:' + CURRENCY_RE.pattern + ')')
 LD_PRICE_RE = re.compile(r'\d+(?:\.\d{1,2})?')
 PRICE_HINT_RE = re.compile(r'price|discount|sale|special|promo|percent|(?<![a-z])old', re.I)
 
@@ -86,11 +87,14 @@ class PriceMarkupChanged(Exception):
 
 
 def parse_price_text(tag: Tag) -> int:
-    """'1 104 299 грн' -> 1104299. Anything else ('від ...', two prices in one tag, other currency) raises."""
+    """
+    '1 104 299 грн' / '1 104 299 ₴' -> 1104299.
+    Anything else ('від ...', two prices in one tag, other currency) raises.
+    """
     text = re.sub(r'\s+', ' ', tag.get_text(' ', strip=True).replace('\xa0', ' ').replace(' ', ' '))
-    if not PRICE_RE.fullmatch(text):
+    if not (match := PRICE_RE.fullmatch(text)):
         raise PriceMarkupChanged(f'Unexpected price text {text!r} in {tag.name}.{".".join(tag.get("class", []))}')
-    return int(text.replace(' грн', '').replace(' ', ''))
+    return int(match.group(1).replace(' ', ''))
 
 
 def element_children(tag: Tag) -> list[Tag]:
@@ -249,7 +253,7 @@ def check_no_discount_signs(hero: Tag, price_block: Optional[Tag], discounted: b
         if any(PROMOTION_CLASS_RE.fullmatch(c) for c in classes):
             if not discounted:
                 raise PriceMarkupChanged(f'Promotion block without discounted price: {str(tag)[:300]}')
-            if 'грн' in tag.get_text():
+            if CURRENCY_RE.search(tag.get_text()):
                 raise PriceMarkupChanged(f'Price inside promotion block: {str(tag)[:300]}')
         if unknown := [
             c for c in classes
