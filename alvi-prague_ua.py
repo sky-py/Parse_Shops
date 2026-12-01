@@ -46,6 +46,11 @@ def translate(element):
 #     </div>
 #     <div class="promotion-countdown promotion-countdown--product" ...> ... (timer, no prices) </div>
 #
+# Since 2026-12-01 the price wrap may be put into a container that holds nothing else:
+#     <div class="product-card-price"> <div class="product-hero__price-wrap"> ... </div> </div>
+# For products without price on the page this container is empty: <div class="product-card-price"></div>
+# (Another new container, div.product-card-pricing, also holds variants etc. and is not price-like, so not checked.)
+#
 # Products that can't be bought (since 2026-10-16): no price-wrap and no sticky bar at all, the price is only in
 # JSON-LD with "availability": "https://schema.org/OutOfStock" (or no offers at all -> price 0, as before).
 #
@@ -63,7 +68,9 @@ OLD_PRICE_CLASSES = {'product-hero__price', 'product-hero__price--old'}
 WRAP_CLASSES = {'product-hero__price-wrap'}
 PROMOTION_WRAP_CLASSES = {'product-hero__price-wrap', 'product-hero__price-wrap--promotion'}
 PROMOTION_STICKER_CLASSES = {'promotion-sticker', 'promotion-sticker--product'}
+CARD_PRICE_CLASSES = {'product-card-price'}
 KNOWN_HERO_PRICE_CLASSES = {
+    'product-card-price',
     'product-hero__price-wrap',
     'product-hero__price-wrap--promotion',
     'product-hero__prices',
@@ -167,6 +174,7 @@ def check_price_markup(soup: BeautifulSoup, ld_product: dict) -> tuple[int, Opti
         known_wrap_children = False
     if not known_wrap_children:
         raise PriceMarkupChanged(f'Price block structure changed: {str(wraps[0])[:500]}')
+    card = check_card_price(hero, wraps[0])
 
     # 2. Inside the prices block: a regular price alone, or a discount: special price + old price in <s>
     price_tags = {}
@@ -197,7 +205,7 @@ def check_price_markup(soup: BeautifulSoup, ld_product: dict) -> tuple[int, Opti
         raise PriceMarkupChanged(f'Promotion price wrap without discounted price: {str(wraps[0])[:300]}')
 
     # 3. Discount signs elsewhere in the product hero
-    check_no_discount_signs(hero, blocks[0], discounted=oldprice is not None)
+    check_no_discount_signs(hero, blocks[0], card, discounted=oldprice is not None)
 
     # 4. Sticky buy bar repeats the current price (no bar for products that can't be bought)
     sticky = soup.find_all(class_='sticky-buy-bar__price')
@@ -224,7 +232,8 @@ def check_hidden_price(soup: BeautifulSoup, hero: Tag, ld_product: dict) -> tupl
         raise PriceMarkupChanged(f'No price block on the page, stock: {stock_text!r}')
     if soup.find(class_='sticky-buy-bar__price'):
         raise PriceMarkupChanged('No price block on the page, but sticky bar has a price')
-    check_no_discount_signs(hero, None, discounted=False)
+    card = check_card_price(hero, None)
+    check_no_discount_signs(hero, None, card, discounted=False)
 
     offers = ld_product.get('offers')
     if offers is None:  # products without any price, written with 0 as before
@@ -236,7 +245,22 @@ def check_hidden_price(soup: BeautifulSoup, hero: Tag, ld_product: dict) -> tupl
     return get_ld_price(ld_product), None
 
 
-def check_no_discount_signs(hero: Tag, price_block: Optional[Tag], discounted: bool) -> None:
+def check_card_price(hero: Tag, wrap: Optional[Tag]) -> Optional[Tag]:
+    """
+    Checks div.product-card-price container (since 2026-12-01): at most one, holding exactly the price wrap,
+    or empty when there is no price on the page. Returns the container or None.
+    """
+    cards = hero.find_all(class_='product-card-price')
+    if not cards:
+        return None
+    if len(cards) > 1 or cards[0].name != 'div' or set(cards[0].get('class', [])) != CARD_PRICE_CLASSES:
+        raise PriceMarkupChanged(f'Unexpected product-card-price containers: {[str(t)[:200] for t in cards]}')
+    if element_children(cards[0]) != ([wrap] if wrap is not None else []):
+        raise PriceMarkupChanged(f'Unexpected content of product-card-price: {str(cards[0])[:500]}')
+    return cards[0]
+
+
+def check_no_discount_signs(hero: Tag, price_block: Optional[Tag], card: Optional[Tag], discounted: bool) -> None:
     """
     Raises on strikethrough, price/sale/discount classes or our known price classes outside the price block.
     Promotion timer / sticker is allowed only next to a discounted price and must not contain prices.
@@ -244,6 +268,8 @@ def check_no_discount_signs(hero: Tag, price_block: Optional[Tag], discounted: b
     allowed = set() if price_block is None else {id(price_block), id(price_block.parent)}
     if price_block is not None:
         allowed |= {id(t) for t in price_block.find_all(True)}
+    if card is not None:  # already checked by check_card_price
+        allowed.add(id(card))
     for tag in hero.find_all(True):
         classes = tag.get('class', [])
         if tag.name in ('s', 'del', 'strike') and id(tag) not in allowed:
