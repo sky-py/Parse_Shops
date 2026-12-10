@@ -51,6 +51,16 @@ def translate(element):
 # For products without price on the page this container is empty: <div class="product-card-price"></div>
 # (Another new container, div.product-card-pricing, also holds variants etc. and is not price-like, so not checked.)
 #
+# Since 2026-12-10 the promotion timer moved into product-card-price after the wrap, and the old price shows
+# the saving, which must be equal to old price - special price:
+#     <div class="product-card-price">
+#       <div class="product-hero__price-wrap product-hero__price-wrap--promotion"> ...
+#           <p class="product-hero__price product-hero__price--old"><s>4 063 400 ₴</s>
+#             <span class="product-hero__saving">−406 340 ₴</span></p> ...
+#       </div>
+#       <div class="promotion-countdown promotion-countdown--product" ...> ... </div>
+#     </div>
+#
 # Products that can't be bought (since 2026-10-16): no price-wrap and no sticky bar at all, the price is only in
 # JSON-LD with "availability": "https://schema.org/OutOfStock" (or no offers at all -> price 0, as before).
 #
@@ -59,6 +69,7 @@ def translate(element):
 
 CURRENCY_RE = re.compile(r'грн|₴')  # site switched from 'грн' to '₴' on 2026-11-28
 PRICE_RE = re.compile(r'(\d{1,3}(?: \d{3})*) (?:' + CURRENCY_RE.pattern + ')')
+SAVING_RE = re.compile(r'[−-] ?' + PRICE_RE.pattern)  # '−406 340 ₴', typographic or ASCII minus
 LD_PRICE_RE = re.compile(r'\d+(?:\.\d{1,2})?')
 PRICE_HINT_RE = re.compile(r'price|discount|sale|special|promo|percent|(?<![a-z])old', re.I)
 
@@ -69,8 +80,11 @@ WRAP_CLASSES = {'product-hero__price-wrap'}
 PROMOTION_WRAP_CLASSES = {'product-hero__price-wrap', 'product-hero__price-wrap--promotion'}
 PROMOTION_STICKER_CLASSES = {'promotion-sticker', 'promotion-sticker--product'}
 CARD_PRICE_CLASSES = {'product-card-price'}
+SAVING_CLASSES = {'product-hero__saving'}
+COUNTDOWN_CLASSES = {'promotion-countdown', 'promotion-countdown--product'}
 KNOWN_HERO_PRICE_CLASSES = {
     'product-card-price',
+    'product-hero__saving',
     'product-hero__price-wrap',
     'product-hero__price-wrap--promotion',
     'product-hero__prices',
@@ -93,13 +107,13 @@ class PriceMarkupChanged(Exception):
     pass
 
 
-def parse_price_text(tag: Tag) -> int:
+def parse_price_text(tag: Tag, regex: re.Pattern = PRICE_RE) -> int:
     """
     '1 104 299 грн' / '1 104 299 ₴' -> 1104299.
     Anything else ('від ...', two prices in one tag, other currency) raises.
     """
     text = re.sub(r'\s+', ' ', tag.get_text(' ', strip=True).replace('\xa0', ' ').replace(' ', ' '))
-    if not (match := PRICE_RE.fullmatch(text)):
+    if not (match := regex.fullmatch(text)):
         raise PriceMarkupChanged(f'Unexpected price text {text!r} in {tag.name}.{".".join(tag.get("class", []))}')
     return int(match.group(1).replace(' ', ''))
 
@@ -185,7 +199,7 @@ def check_price_markup(soup: BeautifulSoup, ld_product: dict) -> tuple[int, Opti
             kind = 'regular'
         elif p.name == 'p' and classes == SPECIAL_PRICE_CLASSES and not inner_tags:
             kind = 'special'
-        elif p.name == 'p' and classes == OLD_PRICE_CLASSES and inner_tags == ['s']:
+        elif p.name == 'p' and classes == OLD_PRICE_CLASSES:  # content is checked in parse_old_price
             kind = 'old'
         else:
             raise PriceMarkupChanged(f'Unknown element in price block: {str(p)[:300]}')
@@ -196,9 +210,12 @@ def check_price_markup(soup: BeautifulSoup, ld_product: dict) -> tuple[int, Opti
     if set(price_tags) == {'regular'}:
         newprice, oldprice = parse_price_text(price_tags['regular']), None
     elif set(price_tags) == {'special', 'old'}:
-        newprice, oldprice = parse_price_text(price_tags['special']), parse_price_text(price_tags['old'])
+        newprice = parse_price_text(price_tags['special'])
+        oldprice, saving = parse_old_price(price_tags['old'])
         if oldprice <= newprice:
             raise PriceMarkupChanged(f'Old price {oldprice} is not greater than special price {newprice}')
+        if saving is not None and saving != oldprice - newprice:
+            raise PriceMarkupChanged(f'Saving {saving} is not equal to old price {oldprice} - special price {newprice}')
     else:
         raise PriceMarkupChanged(f'Unexpected set of prices {sorted(price_tags)}: {str(blocks[0])[:300]}')
     if promotion_wrap and oldprice is None:
@@ -224,6 +241,22 @@ def check_price_markup(soup: BeautifulSoup, ld_product: dict) -> tuple[int, Opti
     return newprice, oldprice
 
 
+def parse_old_price(p: Tag) -> tuple[int, Optional[int]]:
+    """
+    Returns (old_price, saving) from <p ...--old><s>old</s></p>,
+    optionally followed by <span class="product-hero__saving">−saving</span> inside <p> (since 2026-12-10).
+    """
+    children = element_children(p)
+    names = [t.name for t in children]
+    if any(t.find(True) for t in children):
+        raise PriceMarkupChanged(f'Unexpected old price markup: {str(p)[:300]}')
+    if names == ['s']:
+        return parse_price_text(children[0]), None
+    if names == ['s', 'span'] and set(children[1].get('class', [])) == SAVING_CLASSES:
+        return parse_price_text(children[0]), parse_price_text(children[1], SAVING_RE)
+    raise PriceMarkupChanged(f'Unexpected old price markup: {str(p)[:300]}')
+
+
 def check_hidden_price(soup: BeautifulSoup, hero: Tag, ld_product: dict) -> tuple[int, None]:
     """No price block on the page: allowed only for products that can't be bought, price is taken from JSON-LD."""
     stock = hero.find(class_='product-hero__stock')
@@ -247,15 +280,24 @@ def check_hidden_price(soup: BeautifulSoup, hero: Tag, ld_product: dict) -> tupl
 
 def check_card_price(hero: Tag, wrap: Optional[Tag]) -> Optional[Tag]:
     """
-    Checks div.product-card-price container (since 2026-12-01): at most one, holding exactly the price wrap,
-    or empty when there is no price on the page. Returns the container or None.
+    Checks div.product-card-price container (since 2026-12-01): at most one, holding exactly the price wrap
+    (optionally followed by the promotion timer, since 2026-12-10), or empty when there is no price on the page.
+    Returns the container or None.
     """
     cards = hero.find_all(class_='product-card-price')
     if not cards:
         return None
     if len(cards) > 1 or cards[0].name != 'div' or set(cards[0].get('class', [])) != CARD_PRICE_CLASSES:
         raise PriceMarkupChanged(f'Unexpected product-card-price containers: {[str(t)[:200] for t in cards]}')
-    if element_children(cards[0]) != ([wrap] if wrap is not None else []):
+    children = element_children(cards[0])
+    if wrap is None:
+        known = children == []
+    else:
+        # The timer itself is checked in check_no_discount_signs: allowed only with a discount and without prices
+        known = children[:1] == [wrap] and len(children) <= 2 and all(
+            t.name == 'div' and set(t.get('class', [])) == COUNTDOWN_CLASSES for t in children[1:]
+        )
+    if not known:
         raise PriceMarkupChanged(f'Unexpected content of product-card-price: {str(cards[0])[:500]}')
     return cards[0]
 
